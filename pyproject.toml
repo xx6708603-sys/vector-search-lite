@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vector-search-lite"
-version = "0.1.0"
-description = "A tiny, dependency-free vector search library with exact kNN and HNSW approximate search"
+version = "2.0.0"
+description = "A tiny, dependency-free vector search library: exact kNN, HNSW, IVF and int8-quantized search with filtered queries and JSON persistence"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "vector-search-lite contributors" }]
-keywords = ["vector-search", "hnsw", "knn", "nearest-neighbour", "embeddings"]
+keywords = ["vector-search", "hnsw", "ivf", "quantization", "knn", "nearest-neighbour", "embeddings"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

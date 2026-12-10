@@ -1,0 +1,51 @@
+# vector-search-lite
+
+> Tiny zero-dependency vector search for Python 3.11+: exact kNN, HNSW, IVF (k-means inverted lists), and int8-quantized search behind one API, with metadata-filtered search, tombstone deletes + compaction, JSON persistence, batch APIs, index stats, and a built-in recall@k evaluator against exact results. Standard library only.
+
+## Install
+
+```bash
+pip install .
+# or, without installing, from a checkout:
+PYTHONPATH=src python examples/demo.py
+```
+
+## API surface
+
+Indexes (all share add/add_many/update/delete/remove/compact/search/search_many/stats/save/load, ids are any hashable, metadata is a dict):
+
+- `BruteForceIndex(dim, metric="cosine")` — exact scan; the correctness reference.
+- `HNSWIndex(dim, metric="cosine", M=16, ef_construction=200, ef_search=50, seed=42)` — multi-layer proximity graph; `search(..., ef_search=...)` per-query override; `max_level`.
+- `IVFIndex(dim, metric="cosine", nlist=16, nprobe=4, seed=42, max_iter=50)` — seeded deterministic k-means + inverted lists; `train(vectors=None)`, `search(..., nprobe=...)`; `nprobe == nlist` is exact; untrained index auto-trains on first search.
+- `QuantizedIndex(dim, metric="cosine", value_range=None)` — int8 scalar quantization, dequantize-on-search (query stays float); `fit(vectors)`, `error_report(vectors)`, `distance_error(query, vector)`, `code_of(id)`. `add_many` auto-fits; single `add` needs a fitted quantizer.
+- `ScalarQuantizer(dim, value_range=None)` — `fit/encode/decode/step/max_component_error/component_errors/to_dict/from_dict`.
+
+Search: `search(query, k=10, filter=None)` returns `list[SearchResult]` (`.id`, `.distance`, `.metadata`), smaller distance = closer. Metrics: `"cosine"` (1 - similarity), `"ip"` (-dot), `"l2"` (Euclidean).
+
+Filters (`filter=`): dict of key -> scalar (equality), `(lo, hi)` tuple (inclusive range), list/set (membership), or operator dict with `eq/ne/gt/gte/lt/lte/in/not_in/exists`; a callable `metadata -> bool`; or a list of dicts (AND). Missing keys fail every condition except `{"exists": False}`. Exact indexes filter during scan; HNSW filtered search is exact via scan fallback; IVF filters within probed lists.
+
+Helpers: `cosine_distance`, `inner_product_distance`, `l2_distance`, `distance(a, b, metric)`, `recall_at_k(approx, exact, k=None)`, `evaluate_recall(approx_index, exact_index, queries, k=10)`, `save_index(index, path)` / `load_index(path)`, `measure_quantization_error(quantizer, vectors)`, `validate_filter`, `matches_filter`, `IndexStats`.
+
+Edge-case policy (all indexes): empty index search returns `[]`; `k <= 0` or non-int `k` raises `ValueError`; `k > size` returns everything; dim mismatch raises `ValueError`; NaN/inf components in vectors or queries raise `ValueError`; `add` is an upsert (duplicate id replaces), `update` raises `KeyError` for missing ids; `delete` tombstones (excluded immediately, reclaimed by `compact()`), `remove` deletes physically. Persistence (JSON, format v2) stores live entries only and supports str/int ids; other id types raise `TypeError` at save time.
+
+## When to use
+
+- Embedding search inside a Python app, CLI, notebook, or test suite where installing FAISS/Annoy/a vector DB is overkill or impossible (no native deps allowed, offline, vendoring).
+- Small-to-medium corpora (up to ~10^5 vectors) where pure-Python latency is acceptable and you want exact-vs-approximate recall measured in-process.
+- Prototyping retrieval logic with filters, updates, and persistence before moving to a server.
+
+## When not to use
+
+- Million-scale corpora or strict millisecond latency budgets at high QPS — use FAISS, hnswlib, Qdrant, Milvus, or pgvector.
+- Multi-process/multi-node serving, replication, or access control — this is an in-process library with single-file JSON persistence.
+- GPU workloads or non-float embedding types beyond int8 scalar quantization.
+
+## Development
+
+```bash
+PYTHONPATH=src:. python3 -m unittest discover -s tests   # 129 tests
+PYTHONPATH=src python3 benchmarks/bench.py               # build/latency/recall/error
+PYTHONPATH=src python3 examples/demo.py                  # deterministic demo
+```
+
+Version 2.0.0. MIT license. Heat data: GitHub topic vector-search has 8,941 repos (head: ruvnet/ruflo, 83,773 stars; heat score 85 = 50 + 45 - 10 giant-head deduction); the hnsw subtopic has 817 repos.

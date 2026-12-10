@@ -17,7 +17,10 @@ from dataclasses import dataclass, field
 from typing import Any, Hashable, Iterable, Sequence
 
 from .distances import distance, validate_metric
+from .filters import FilterSpec, matches_filter, validate_filter
+from .stats import IndexStats, estimate_memory, metadata_bytes
 from .types import SearchResult
+from .validation import validate_dim, validate_k, validate_metadata, validate_vector
 
 
 @dataclass
@@ -49,7 +52,18 @@ class HNSWIndex:
         Can be overridden per query.
     seed:
         Seed for level assignment, for reproducible builds.
+
+    Duplicate-id policy: ``add`` is an upsert (re-adding an id
+    replaces and re-links it); ``update`` raises ``KeyError`` for a
+    missing id. ``delete`` tombstones a node: it stays in the graph
+    for traversal but is never returned, and ``compact`` rebuilds the
+    graph from live entries only. Filtered search (``filter=...``)
+    falls back to an exact scan over live entries, guaranteeing the
+    same results as ``BruteForceIndex`` with the same filter; the
+    graph accelerates unfiltered search.
     """
+
+    index_type = "hnsw"
 
     def __init__(
         self,
@@ -60,22 +74,22 @@ class HNSWIndex:
         ef_search: int = 50,
         seed: int | None = 42,
     ) -> None:
-        if dim <= 0:
-            raise ValueError("dim must be positive")
+        self.dim = validate_dim(dim)
         if M < 2:
             raise ValueError("M must be at least 2")
         if ef_construction < 1 or ef_search < 1:
             raise ValueError("ef_construction and ef_search must be >= 1")
-        self.dim = dim
         self.metric = validate_metric(metric)
         self.M = M
         self.ef_construction = ef_construction
         self.ef_search = ef_search
+        self.seed = seed
         self._mL = 1.0 / math.log(M)
         self._rng = random.Random(seed)
         self._nodes: dict[Hashable, _Node] = {}
         self._entry_point: Hashable | None = None
         self._max_level = -1
+        self._tombstones: set[Hashable] = set()
 
     # -- mutation -----------------------------------------------------
     def add(
@@ -87,6 +101,7 @@ class HNSWIndex:
         """Insert one vector. Re-adding an id replaces its vector/metadata
         and re-links it (simple approach: remove links, then insert)."""
         vec = self._validate(vector)
+        self._tombstones.discard(id)
         if id in self._nodes:
             self._unlink(id)
             del self._nodes[id]
@@ -102,7 +117,7 @@ class HNSWIndex:
         node = _Node(
             id=id,
             vector=vec,
-            metadata=dict(metadata) if metadata else {},
+            metadata=validate_metadata(metadata),
             level=level,
             neighbors=[[] for _ in range(level + 1)],
         )
@@ -152,14 +167,89 @@ class HNSWIndex:
         self,
         items: Iterable[tuple[Hashable, Sequence[float]]]
         | Iterable[tuple[Hashable, Sequence[float], dict[str, Any] | None]],
-    ) -> None:
+    ) -> int:
+        """Add many items in order; returns how many were processed."""
+        count = 0
         for item in items:
             if len(item) == 2:  # type: ignore[arg-type]
                 id_, vec = item  # type: ignore[misc]
                 self.add(id_, vec)
-            else:
+            elif len(item) == 3:  # type: ignore[arg-type]
                 id_, vec, meta = item  # type: ignore[misc]
                 self.add(id_, vec, meta)
+            else:
+                raise ValueError(f"add_many items must have 2 or 3 elements, got {len(item)}")  # type: ignore[arg-type]
+            count += 1
+        return count
+
+    def update(
+        self,
+        id: Hashable,
+        vector: Sequence[float],
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Replace a live id's vector (re-linked). Raises KeyError if missing.
+
+        When ``metadata`` is ``None`` the existing metadata is kept.
+        """
+        if id not in self._nodes or id in self._tombstones:
+            raise KeyError(f"cannot update missing id: {id!r}")
+        kept = dict(self._nodes[id].metadata) if metadata is None else metadata
+        self.add(id, vector, kept)
+
+    def delete(self, id: Hashable) -> bool:
+        """Tombstone-delete one id; returns True if a live entry was deleted.
+
+        The node remains in the graph for traversal (removing it could
+        disconnect neighbours) but is never returned by search.
+        ``compact`` rebuilds the graph without tombstoned nodes.
+        """
+        if id in self._nodes and id not in self._tombstones:
+            self._tombstones.add(id)
+            return True
+        return False
+
+    def remove(self, id: Hashable) -> bool:
+        """Physically unlink and remove one id; returns True if it existed."""
+        if id not in self._nodes:
+            return False
+        self._unlink(id)
+        del self._nodes[id]
+        self._tombstones.discard(id)
+        if self._entry_point == id:
+            self._entry_point = None
+            self._max_level = -1
+            for node in self._nodes.values():
+                if node.level > self._max_level:
+                    self._max_level = node.level
+                    self._entry_point = node.id
+        return True
+
+    def compact(self) -> int:
+        """Rebuild the graph from live entries; returns tombstones dropped.
+
+        The rebuild replays live entries in insertion order with the
+        original seed, so the compacted index behaves exactly like a
+        freshly built index over the same entries.
+        """
+        dropped = len(self._tombstones)
+        live = self.entries()
+        fresh = HNSWIndex(
+            dim=self.dim,
+            metric=self.metric,
+            M=self.M,
+            ef_construction=self.ef_construction,
+            ef_search=self.ef_search,
+            seed=self.seed,
+        )
+        for vid, vec, meta in live:
+            fresh.add(vid, vec, meta)
+        self._nodes = fresh._nodes
+        self._entry_point = fresh._entry_point
+        self._max_level = fresh._max_level
+        self._rng = fresh._rng
+        self._tombstones = set()
+        return dropped
 
     # -- query --------------------------------------------------------
     def search(
@@ -167,14 +257,27 @@ class HNSWIndex:
         query: Sequence[float],
         k: int = 10,
         ef_search: int | None = None,
+        filter: FilterSpec = None,
     ) -> list[SearchResult]:
-        """Return up to ``k`` approximate nearest neighbours, nearest first."""
-        if k <= 0:
-            raise ValueError("k must be positive")
-        q = self._validate(query)
-        if not self._nodes or self._entry_point is None:
+        """Return up to ``k`` approximate nearest neighbours, nearest first.
+
+        Tombstoned nodes may be traversed but are never returned.
+        With ``filter`` set, search falls back to an exact scan over
+        live entries (filter applied during the scan), guaranteeing
+        the same results as ``BruteForceIndex`` with the same filter.
+        """
+        validate_k(k)
+        validate_filter(filter)
+        if ef_search is not None and ef_search < 1:
+            raise ValueError("ef_search must be >= 1")
+        q = validate_vector(query, self.dim, what="query")
+        if len(self) == 0 or self._entry_point is None:
             return []
+        if filter is not None:
+            return self._exact_filtered_search(q, k, filter)
         ef = max(ef_search if ef_search is not None else self.ef_search, k)
+        # Widen the candidate pool so tombstones cannot starve results.
+        ef += len(self._tombstones)
         entry = self._entry_point
         for layer in range(self._max_level, 0, -1):
             entry = self._greedy_closest(q, entry, layer)
@@ -186,18 +289,104 @@ class HNSWIndex:
                 distance=dist,
                 metadata=dict(self._nodes[nid].metadata),
             )
-            for dist, nid in candidates[:k]
+            for dist, nid in candidates
+            if nid not in self._tombstones
         ]
-        return results
+        return results[:k]
+
+    def _exact_filtered_search(
+        self, q: tuple[float, ...], k: int, filter: FilterSpec
+    ) -> list[SearchResult]:
+        scored = [
+            SearchResult(
+                id=node.id,
+                distance=self._dist(q, node.vector),
+                metadata=dict(node.metadata),
+            )
+            for node in self._nodes.values()
+            if node.id not in self._tombstones and matches_filter(node.metadata, filter)
+        ]
+        scored.sort(key=lambda r: (r.distance, str(r.id)))
+        return scored[:k]
+
+    def search_many(
+        self,
+        queries: Iterable[Sequence[float]],
+        k: int = 10,
+        ef_search: int | None = None,
+        filter: FilterSpec = None,
+    ) -> list[list[SearchResult]]:
+        """Run ``search`` for each query; one result list per query, in order."""
+        validate_k(k)
+        validate_filter(filter)
+        return [self.search(q, k=k, ef_search=ef_search, filter=filter) for q in queries]
+
+    # -- introspection --------------------------------------------------
+    def stats(self) -> IndexStats:
+        """Size, tombstones, graph shape and deterministic memory estimate."""
+        edges = sum(len(layer) for node in self._nodes.values() for layer in node.neighbors)
+        meta_total = sum(metadata_bytes(n.metadata) for n in self._nodes.values())
+        return IndexStats(
+            index_type=self.index_type,
+            size=len(self),
+            tombstones=len(self._tombstones),
+            dim=self.dim,
+            metric=self.metric,
+            memory_estimate_bytes=estimate_memory(
+                stored_entries=len(self._nodes),
+                dim=self.dim,
+                metadata_total_bytes=meta_total,
+                edges=edges,
+            ),
+            extra={
+                "stored_entries": len(self._nodes),
+                "edges": edges,
+                "max_level": self._max_level,
+                "M": self.M,
+                "ef_construction": self.ef_construction,
+                "ef_search": self.ef_search,
+            },
+        )
+
+    def ids(self) -> list[Hashable]:
+        """Live ids in insertion order."""
+        return [nid for nid in self._nodes if nid not in self._tombstones]
+
+    def get_metadata(self, id: Hashable) -> dict[str, Any] | None:
+        """Metadata of a live id, or ``None`` if missing/tombstoned."""
+        node = self._nodes.get(id)
+        if node is None or id in self._tombstones:
+            return None
+        return dict(node.metadata)
+
+    def entries(self) -> list[tuple[Hashable, tuple[float, ...], dict[str, Any]]]:
+        """Live ``(id, vector, metadata)`` triples in insertion order."""
+        return [
+            (node.id, node.vector, dict(node.metadata))
+            for node in self._nodes.values()
+            if node.id not in self._tombstones
+        ]
+
+    # -- persistence ----------------------------------------------------
+    def save(self, path: str) -> None:
+        """Save live entries + config to JSON; load rebuilds the graph."""
+        from .persistence import save_index
+
+        save_index(self, path)
+
+    @classmethod
+    def load(cls, path: str) -> "HNSWIndex":
+        """Load an index saved by ``save``; the file must hold this type."""
+        from .persistence import load_index
+
+        index = load_index(path)
+        if not isinstance(index, cls):
+            raise ValueError(f"file holds a {index.index_type} index, not {cls.index_type}")
+        return index
 
     # -- internals ----------------------------------------------------
     def _validate(self, vector: Sequence[float]) -> tuple[float, ...]:
-        vec = tuple(float(x) for x in vector)
-        if len(vec) != self.dim:
-            raise ValueError(
-                f"dimension mismatch: expected {self.dim}, got {len(vec)}"
-            )
-        return vec
+        return validate_vector(vector, self.dim)
 
     def _dist(self, a: Sequence[float], b: Sequence[float]) -> float:
         return distance(a, b, self.metric)
@@ -288,15 +477,17 @@ class HNSWIndex:
 
     # -- helpers ------------------------------------------------------
     def __len__(self) -> int:
-        return len(self._nodes)
+        return len(self._nodes) - len(self._tombstones)
 
     def __contains__(self, id: Hashable) -> bool:
-        return id in self._nodes
+        return id in self._nodes and id not in self._tombstones
 
     @property
     def max_level(self) -> int:
         return self._max_level
 
     def get(self, id: Hashable) -> tuple[float, ...] | None:
+        if id in self._tombstones:
+            return None
         node = self._nodes.get(id)
         return node.vector if node else None
